@@ -1,75 +1,112 @@
 import os
+import logging
 
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
-from langchain_core.messages import (
-    SystemMessage,
-    HumanMessage,
-)
+from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, Field, field_validator
+from fastapi import FastAPI, HTTPException
 
-# 1. Load environment variables
 load_dotenv()
 
-if not os.getenv("GROQ_API_KEY"):
-    raise RuntimeError("Missing GROQ_API_KEY in .env")
 
-# 2. Initialize LLM
+MODEL_NAME = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
+
+
+if not os.getenv("GROQ_API_KEY"):
+    raise RuntimeError("GROQ_API_KEY is missing")
+
+
+logger = logging.getLogger(__name__)
+
+
+# Initializing Model using provider specific class 
 model = ChatGroq(
-    model="openai/gpt-oss-20b",
-    temperature=0.3,
+    model=MODEL_NAME,
+    max_tokens=400,
+    max_retries=1,
+    timeout=300
 )
 
-# 3. System instructions
-SYSTEM_PROMPT = """
-You are a helpful AI Engineering tutor.
 
-- Explain Python, GenAI, and agentic AI concepts.
-- Use simple English.
-- Provide examples when helpful.
-- Keep answers concise.
-"""
+# Creating Prompts
+prompts = ChatPromptTemplate.from_messages([
+    (
+        "system",
+            """
+            You are an engineering support assistant.
 
-# 4. Initialize conversation history
-messages = [
-    SystemMessage(content=SYSTEM_PROMPT)
-]
+            Your responsibilities:
+            - Explain Python, APIs, cloud, and AI concepts.
+            - Give clear, technically accurate answers.
+            - Provide code examples when helpful.
+            - Admit uncertainty when you don't know.
 
-print("AI Engineering Chatbot ")
-print("Commands: exit, /reset\n")
+            You do not have access to private company
+            systems or documents. Never claim otherwise.
+            """,
+    ),
+    ("human", "{question}")
+])
 
-while True:
-    question = input("You: ").strip()
+# compose the langchain pipeline
+chat_chain = prompts | model
 
-    if question.lower() == "exit":
-        break
 
-    if question.lower() == "/reset":
-        messages = [
-            SystemMessage(content=SYSTEM_PROMPT)
-        ]
-        print("Conversation cleared.\n")
-        continue
+# Pydantic class for Request Validation
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value:str) -> str:
+        value = value.strip()
+        
+        if not value:
+            raise ValueError("Message cannot be empty")
+        
+        return value
 
-    if not question:
-        continue
 
-    # 5. Create the current user message
-    user_message = HumanMessage(content=question)
+# Model for responding to Request
+class ChatResponse(BaseModel):
+    reply: str
+    model: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
-    # 6. Send previous messages + current question
+
+app = FastAPI(
+    title="Engineering Support Chat API",
+    version="1.0"
+)
+
+
+# health api to check Server health
+@app.get("/health")
+async def get_health():
+    return {"status": "ok"}
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest):
     try:
-        response = model.invoke(
-            [*messages, user_message]
-        )
+        response = await chat_chain.ainvoke({"question": request.message})
+    
     except Exception as exc:
-        print(f"Request failed: {exc}\n")
-        continue
-
-    # 7. Save both messages after successful response
-    messages.extend([
-        user_message,
-        response,
-    ])
-
-    # 8. Display the response
-    print(f"AI: {response.content}\n")
+        logger.exception("LLM request failed")
+        
+        raise HTTPException(
+            status_code=502,
+            details="AI service temporarily unavailable"
+        ) from exc
+    
+    usage = response.usage_metadata or {}
+    
+    return ChatResponse(
+        reply=response.content,
+        model=response.response_metadata.get("model_name", MODEL_NAME),
+        input_tokens=usage.get("input_tokens"),
+        output_tokens=usage.get("output_tokens")
+    )
+   
