@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_core.prompts import (ChatPromptTemplate, MessagesPlaceholder)
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, count_tokens_approximately
 from pydantic import BaseModel, Field, field_validator
 from fastapi import FastAPI, HTTPException, Request
 from contextlib import asynccontextmanager
@@ -27,6 +27,11 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is missing")
+
+
+# Application-level context budget
+MAX_INPUT_TOKENS=3000
+TOKEN_SAFETY_MARGIN=200
 
 
 @asynccontextmanager
@@ -134,6 +139,7 @@ app = FastAPI(
 async def get_health():
     return {"status": "ok"}
 
+
 # API endpoint to send the request for user questions
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, http_request: Request):
@@ -163,7 +169,9 @@ async def chat(payload: ChatRequest, http_request: Request):
         
     
     try:
-        response = await chat_chain.ainvoke({"question": payload.message, "history": previous_messages})
+        response = await chat_chain.ainvoke(
+            {"question": payload.message, "history": previous_messages}
+            )
     
     except Exception as exc:
         logger.exception("LLM request failed")
@@ -207,3 +215,4 @@ async def chat(payload: ChatRequest, http_request: Request):
         input_tokens=usage.get("input_tokens"),
         output_tokens=usage.get("output_tokens")
     )
+
