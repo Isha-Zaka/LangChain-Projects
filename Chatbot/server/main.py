@@ -1,11 +1,15 @@
 from dotenv import load_dotenv
 
+from time import perf_counter
+
 from langchain_groq import ChatGroq
 
 from langchain_core.prompts import (
     ChatPromptTemplate,
     MessagesPlaceholder,
 )
+
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 
 from langchain_core.output_parsers import StrOutputParser
 
@@ -15,9 +19,12 @@ from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
     AIMessage,
-    count_tokens_approximately,
     trim_messages,
 )
+
+from langchain_core.messages.utils import count_tokens_approximately
+
+
 
 
 # ==================
@@ -39,6 +46,9 @@ KEEP_RECENT_MESSAGES = 4
 
 model = ChatGroq(
     model="openai/gpt-oss-20b",
+    timeout=20,
+    max_retries=2,
+    stream_usage=True
 )
 
 
@@ -55,7 +65,7 @@ conversation_summary = ""
 summarized_message_count = 0
 
 
-# ======================
+
 # 4. MAIN CHATBOT PROMPT 
 # =======================
 
@@ -148,6 +158,8 @@ def summarize_if_needed():
             conversation_summary or "No previous summary."
         ),
         "older_messages": older_messages,
+    }, config={
+        "callback": ["usage_callback"]
     })
 
     # Save the updated summary
@@ -211,6 +223,11 @@ def select_recent_history(
 # ===============
 
 def get_ai_response(question: str) -> str:
+    
+    start_time = perf_counter()
+    
+    # tracing the call
+    usage_callback = UsageMetadataCallbackHandler()
 
     # Step 1: Update summary if enough messages exist
     summarize_if_needed()
@@ -233,24 +250,47 @@ def get_ai_response(question: str) -> str:
         f" | Summarized: {summarized_message_count}"
         f" | Sent as recent history: {len(recent_history)}"
     )
+    
+    try:
+        full_answer = ""
+    
+        # Step 4: Generate response
+        for chunk in chain.stream({
+            "summary": (
+                conversation_summary
+                or "No earlier conversation summary."
+            ),
+            "history": recent_history,
+            "question": question,
+        }, config={
+            "callbacks": [usage_callback]
+        }):
+            print(chunk, end="", flush=True)
+            
+            full_answer += chunk
+        
+        
+        print()  # Move to the next terminal line
+    
+    
+        # Step 5: Save new question + answer
+        history.add_messages([
+            HumanMessage(content=question),
+            AIMessage(content=full_answer),
+        ])
+    
+        return full_answer
+    
+    except:
+        print("API unavailable")
+    # except openai.APITimeoutError:
+    #     error_message = "AI request timed out."
 
-    # Step 4: Generate response
-    answer = chain.invoke({
-        "summary": (
-            conversation_summary
-            or "No earlier conversation summary."
-        ),
-        "history": recent_history,
-        "question": question,
-    })
+    # except openai.RateLimitError:
+    #     error_message = "Rate limit or quota issue."
 
-    # Step 5: Save new question + answer
-    history.add_messages([
-        HumanMessage(content=question),
-        AIMessage(content=answer),
-    ])
-
-    return answer
+    # except openai.APIConnectionError:
+    #     error_message = "Could not connect to the AI service."
 
 
 # =========================
@@ -259,7 +299,7 @@ def get_ai_response(question: str) -> str:
 
 while True:
 
-    question = input("You: ").strip()
+    question = input("\nYou: ").strip()
 
     if question.lower() == "exit":
         break
@@ -267,7 +307,35 @@ while True:
     if not question:
         continue
 
-    answer = get_ai_response(question)
+    get_ai_response(question)
 
-    print(f"AI: {answer}")
+def print_request_metrics(
+    start_time,
+    first_chunk_time,
+    usage_callback,
+):
 
+    duration = perf_counter() - start_time
+
+    print(f"[Metrics] Duration: {duration:.2f}s")
+
+    if first_chunk_time is not None:
+        first_text_duration = (
+            first_chunk_time - start_time
+        )
+
+        print(
+            f"[Metrics] First text: "
+            f"{first_text_duration:.2f}s"
+        )
+
+    if not usage_callback.usage_metadata:
+        print("[Usage] No token usage reported.")
+        return
+
+    for model_name, usage in usage_callback.usage_metadata.items():
+
+        print(f"[Usage] Model: {model_name}")
+        print(f"[Usage] Input: {usage['input_tokens']}")
+        print(f"[Usage] Output: {usage['output_tokens']}")
+        print(f"[Usage] Total: {usage['total_tokens']}")
